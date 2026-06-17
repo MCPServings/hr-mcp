@@ -40,14 +40,24 @@ No third-party dependencies — pure Python standard library. One file does the 
 | **NIH RePORTER** | active research grants ($ amount + PI + org) — a live, funded lab | no |
 | **ClinicalTrials.gov** v2 | trial principal investigators & sponsors (surfaces *industry-employed* clinicians) | no |
 | **ORCID expanded-search** | *people-first* channel: find researchers who declare the field as a keyword and/or work at a target company — independent of paper citations | no |
+| **GitHub** user search | *people-first* channel for computational / AI-pharma / bioinformatics roles: tool authors with company, location, followers, bio | optional `GITHUB_TOKEN` (raises rate limit) |
 
 ORCID is the linchpin: it both **disambiguates** a byline into one real person
 and reports where they work **now** (paper affiliations are only current as of
-publication). The two entry points are complementary: the **paper channel**
-finds authors of high-cited works; the **ORCID people channel** finds people who
+publication). The entry points are complementary: the **paper channel** finds
+authors of high-cited works; the **ORCID people channel** finds people who
 *self-declare* the expertise (or sit at a named competitor) even when their
-papers aren't highly cited. Hits are merged and de-duplicated by ORCID /
-OpenAlex id.
+papers aren't highly cited; the **GitHub channel** finds the engineers behind
+computational tools. Hits are merged and de-duplicated by ORCID / OpenAlex id /
+name.
+
+### Deep-link search URLs (the "last mile")
+
+For every candidate the tool also emits ready-to-click **search links** —
+LinkedIn, Google, Google Scholar, 脉脉 (Maimai), 猎聘 (Liepin), BOSS 直聘
+(Zhipin) — pre-filled with `name + current employer`. **The tool fetches
+nothing from these sites**; it just turns each candidate into a row of buttons a
+human opens to verify. Zero scraping, zero risk.
 
 ---
 
@@ -97,6 +107,10 @@ python -m hr_mcp "antibody drug conjugate" --seniority senior \
 | `--people-keywords` | = `query` | comma-separated keywords for ORCID people-search |
 | `--people-affiliation` | — | restrict ORCID people-search to an org (e.g. `Genentech`) to mine a competitor |
 | `--people-max` | `40` | how many people to pull from ORCID search |
+| `--github` / `--no-github` | off | also run the GitHub user-search channel (computational/bioinformatics) |
+| `--github-keywords` | = `query` | keywords for GitHub search (a single distinctive tool/term works best) |
+| `--github-location` | — | restrict GitHub users to a location (e.g. `Boston`) |
+| `--github-max` | `15` | how many GitHub users to pull |
 | `--mailto` | `research@example.org` | contact address for the OpenAlex polite pool |
 
 ### Ranking

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -38,6 +39,7 @@ from typing import Any
 _UA = "talent-sourcing/1.0 (private research)"
 _MAILTO = "research@example.org"          # OpenAlex polite pool（随便填个能联系到的）
 _S2_KEY = ""                              # 可选: Semantic Scholar key（留空也能跑）
+_GH_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()  # 可选: GitHub token（抬高搜索限流）
 _RETRY = {429, 500, 502, 503, 504}
 
 
@@ -333,8 +335,10 @@ class Candidate:
     # output
     score: float = 0.0
     flags: list[str] = field(default_factory=list)
-    sources: list[str] = field(default_factory=list)        # 召回渠道: paper / orcid-people
+    sources: list[str] = field(default_factory=list)        # 召回渠道: paper / orcid-people / github
     match_keywords: list[str] = field(default_factory=list)  # ORCID 自填关键词命中
+    github: dict = field(default_factory=dict)               # {login,url,followers,bio,location,company}
+    search_links: dict = field(default_factory=dict)         # 深链搜索 URL（工具不抓，人工点开）
 
 
 _POS_RANK = {"first": 0, "last": 1, "middle": 2}
@@ -564,14 +568,18 @@ def collect_people_candidates(people: list[dict], keywords: str) -> list[Candida
 
 def merge_candidates(paper_map: dict[str, Candidate],
                      people: list[Candidate]) -> dict[str, Candidate]:
-    """把人物渠道候选人并入论文渠道候选池，按 OpenAlex id / ORCID 去重。"""
+    """把人物/GitHub 渠道候选人并入论文渠道候选池，按 OpenAlex id / ORCID / 姓名去重。"""
     by_orcid = {c.orcid: c for c in paper_map.values() if c.orcid}
+    by_name = {c.name_key: c for c in paper_map.values() if c.name_key}
     for pc in people:
         existing = None
         if pc.openalex_id and pc.openalex_id in paper_map:
             existing = paper_map[pc.openalex_id]
         elif pc.orcid and pc.orcid in by_orcid:
             existing = by_orcid[pc.orcid]
+        elif pc.github and pc.name_key and pc.name_key in by_name:
+            # GitHub 候选人无 ORCID/OAid，仅当姓名命中已有候选人才合并（弱匹配，谨慎）
+            existing = by_name[pc.name_key]
         if existing:
             for src in pc.sources:
                 if src not in existing.sources:
@@ -579,14 +587,117 @@ def merge_candidates(paper_map: dict[str, Candidate],
             for kw in pc.match_keywords:
                 if kw not in existing.match_keywords:
                     existing.match_keywords.append(kw)
+            if pc.github and not existing.github:
+                existing.github = pc.github
             if pc.is_industry:
                 existing.is_industry = True
         else:
-            key = pc.openalex_id or f"orcid:{pc.orcid}"
+            key = (pc.openalex_id or (f"orcid:{pc.orcid}" if pc.orcid else "")
+                   or (f"github:{pc.github.get('login')}" if pc.github else "")
+                   or f"name:{pc.name_key}")
             paper_map[key] = pc
             if pc.orcid:
                 by_orcid[pc.orcid] = pc
     return paper_map
+
+
+# ----------------------------------------------------------------------------- 深链搜索 URL（最后一公里：工具只生成链接，不抓任何数据，人工点开）
+def build_search_links(name: str, employer: str = "") -> dict:
+    """把「姓名 + 现任机构」变成一排可点的搜索链接。纯字符串拼接，零风险。
+
+    LinkedIn/Google/Scholar 用原生搜索；脱机类国内平台（脉脉/猎聘/BOSS）的人名搜
+    索多在登录墙后，用各平台原生搜索句。HR 点开自己看，「看」这一步交给人工。
+    """
+    nm = (name or "").strip()
+    if not nm:
+        return {}
+    qn = urllib.parse.quote_plus(nm)
+    full = urllib.parse.quote_plus(f"{nm} {employer}".strip())
+    quoted = urllib.parse.quote_plus(f'"{nm}" {employer}'.strip())
+    return {
+        "linkedin": f"https://www.linkedin.com/search/results/people/?keywords={full}",
+        "google": f"https://www.google.com/search?q={quoted}",
+        "google_scholar": f"https://scholar.google.com/citations?view_op=search_authors&mauthors={qn}",
+        "maimai": f"https://maimai.cn/web/search_center?type=contact&query={qn}",
+        "liepin": f"https://www.liepin.com/zhaopin/?key={qn}",
+        "boss": f"https://www.zhipin.com/web/geek/job?query={qn}",
+    }
+
+
+def attach_search_links(cands: list[Candidate]) -> None:
+    for c in cands:
+        c.search_links = build_search_links(
+            c.name, c.current_employer or c.last_known_institution or "")
+
+
+# ----------------------------------------------------------------------------- GitHub 渠道（计算/AI 制药、bioinformatics 岗位）
+def _gh_get(path: str, params: dict) -> dict:
+    headers = {"User-Agent": _UA, "Accept": "application/vnd.github+json"}
+    if _GH_TOKEN:
+        headers["Authorization"] = f"Bearer {_GH_TOKEN}"
+    url = f"https://api.github.com{path}?" + urllib.parse.urlencode(
+        {k: v for k, v in params.items() if v not in (None, "")})
+    raw = _req(url, headers=headers)
+    return json.loads(raw) if raw else {}
+
+
+def github_profile(login: str) -> dict:
+    try:
+        return _gh_get(f"/users/{login}", {})
+    except Exception:
+        return {}
+
+
+def collect_github_candidates(query: str, *, max_results: int = 15,
+                              location: str = "") -> list[Candidate]:
+    """GitHub 用户搜索 → Candidate（sources=['github']）。拉 profile 补 公司/位置/粉丝/bio。"""
+    # ⚠️ GitHub 搜索里 '-' 是排除操作符（'RNA-seq' = RNA 排除 seq），标点也会干扰。
+    # 清洗成纯词，避免 0 命中。
+    q = re.sub(r"[^\w\s]", " ", query)
+    q = re.sub(r"\s+", " ", q).strip()
+    if location.strip():
+        q += f" location:{location.strip()}"
+    try:
+        data = _gh_get("/search/users", {"q": q, "per_page": min(max_results, 50)})
+    except Exception:
+        return []
+    items = (data.get("items") or [])[:max_results]
+
+    def _one(it: dict) -> Candidate | None:
+        login = it.get("login")
+        if not login:
+            return None
+        p = github_profile(login)
+        nm = (p.get("name") or login).strip()
+        c = Candidate(name=nm, name_key=name_key(nm))
+        c.sources = ["github"]
+        company = (p.get("company") or "").lstrip("@").strip()
+        if company:
+            c.current_employer = company
+            if is_industry(company):
+                c.is_industry = True
+        c.last_known_institution = c.last_known_institution or (company or None)
+        if p.get("email"):
+            c.email = p["email"]
+        c.github = {
+            "login": login,
+            "url": p.get("html_url") or f"https://github.com/{login}",
+            "followers": p.get("followers", 0),
+            "public_repos": p.get("public_repos", 0),
+            "bio": (p.get("bio") or "")[:160],
+            "location": p.get("location") or "",
+            "company": company,
+            "blog": p.get("blog") or "",
+        }
+        return c
+
+    out: list[Candidate] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for fut in as_completed([ex.submit(_one, it) for it in items]):
+            c = fut.result()
+            if c:
+                out.append(c)
+    return out
 
 
 # ----------------------------------------------------------------------------- scoring
@@ -602,6 +713,9 @@ def score(c: Candidate, *, seniority: str) -> float:
     # 纯 ORCID 人物渠道（无论文署名命中）：用 h-index 撑基础影响力，避免无脑沉底。
     if not c.papers:
         s = max(s, (c.h_index or 0) * 1.5)
+    # 纯 GitHub 渠道（无论文/无 h-index）：用 粉丝数作影响力代理，给个温和基分。
+    if "github" in c.sources and not c.papers and not c.h_index:
+        s = max(s, 8.0 + min(c.github.get("followers", 0), 800) * 0.04)
     if c.match_keywords:                                    # ORCID 自填该领域关键词 = 主动声明
         s += min(len(c.match_keywords), 3) * 4.0
 
@@ -668,6 +782,21 @@ def fmt_console(cands: list[Candidate], *, top: int) -> str:
         if c.employment_history and len(c.employment_history) > 1:
             hist = " ← ".join(f"{e['org']}({e['since'] or '?'})" for e in c.employment_history[:3])
             lines.append(f"     履历: {hist}")
+        if c.github:
+            g = c.github
+            extra = f" loc={g['location']}" if g.get("location") else ""
+            lines.append(f"     GitHub: {g['url']}  粉丝={g.get('followers',0)} repos={g.get('public_repos',0)}{extra}")
+            if g.get("bio"):
+                lines.append(f"             bio: {g['bio']}")
+        if c.search_links:
+            sl = c.search_links
+            lines.append("     搜索: " + "  ".join(
+                f"{label}={sl[key]}" for label, key in (
+                    ("LinkedIn", "linkedin"), ("Scholar", "google_scholar"),
+                    ("Google", "google")) if sl.get(key)))
+            lines.append("           " + "  ".join(
+                f"{label}={sl[key]}" for label, key in (
+                    ("脉脉", "maimai"), ("猎聘", "liepin"), ("BOSS", "boss")) if sl.get(key)))
         lines.append("")
     return "\n".join(lines)
 
@@ -691,6 +820,11 @@ def main() -> int:
     ap.add_argument("--people-affiliation", default="",
                     help="限定 ORCID 人物搜索的机构，挖特定公司（如 Genentech）")
     ap.add_argument("--people-max", type=int, default=40, help="ORCID 人物搜索取多少人")
+    ap.add_argument("--github", action=argparse.BooleanOptionalAction, default=False,
+                    help="加 GitHub 用户搜索渠道（计算/AI 制药、bioinformatics 岗位有用；默认关）")
+    ap.add_argument("--github-keywords", default="", help="GitHub 搜索关键词（默认用 query）")
+    ap.add_argument("--github-location", default="", help="限定 GitHub 用户位置（如 Boston）")
+    ap.add_argument("--github-max", type=int, default=15, help="GitHub 搜索取多少人")
     ap.add_argument("--mailto", default=_MAILTO, help="OpenAlex polite pool 联系邮箱")
     args = ap.parse_args()
 
@@ -726,6 +860,16 @@ def main() -> int:
         log(f"      ORCID 命中 {len(people)} 人 → 新增 {len(cands_map) - before} 人"
             f"（其余与论文渠道重合）")
 
+    if args.github:
+        gkw = args.github_keywords or args.query
+        gtail = f" @ {args.github_location}" if args.github_location else ""
+        log(f"[+]   GitHub 用户搜索（计算/bioinfo 渠道）: {gkw!r}{gtail}…")
+        gh_cands = collect_github_candidates(gkw, max_results=args.github_max,
+                                             location=args.github_location)
+        before = len(cands_map)
+        merge_candidates(cands_map, gh_cands)
+        log(f"      GitHub 命中 {len(gh_cands)} 人 → 新增 {len(cands_map) - before} 人")
+
     log("[4/6] NIH RePORTER(经费) + ClinicalTrials.gov(临床PI) 建索引…")
     grants_idx = reporter_index(args.query, from_year=args.from_year)
     trials_idx = ctgov_index(args.query)
@@ -739,6 +883,10 @@ def main() -> int:
         c.score = score(c, seniority=args.seniority)
     cands.sort(key=lambda c: c.score, reverse=True)
     shortlist = cands[:args.shortlist]
+    # 显式开启的 GitHub 渠道候选人（已富集、数量少）不该被分数截断静默丢掉，保留进 shortlist
+    if args.github:
+        in_sl = set(id(c) for c in shortlist)
+        shortlist += [c for c in cands if "github" in c.sources and id(c) not in in_sl]
 
     log(f"[5/6] 对 top {len(shortlist)} 深度富集: ORCID 现任雇主 + 通讯邮箱…")
     deep_enrich(shortlist)
@@ -748,6 +896,7 @@ def main() -> int:
     for c in shortlist:
         c.score = score(c, seniority=args.seniority)
     shortlist.sort(key=lambda c: c.score, reverse=True)
+    attach_search_links(shortlist)
 
     print(fmt_console(shortlist, top=args.top))
 
