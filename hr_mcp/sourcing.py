@@ -803,6 +803,103 @@ def fmt_console(cands: list[Candidate], *, top: int) -> str:
 
 def main() -> int:
     global _MAILTO
+def run_pipeline(
+    query: str,
+    *,
+    from_year: int = 2023,
+    min_cites: int = 30,
+    max_papers: int = 25,
+    max_authors: int = 30,
+    seniority: str = "junior",
+    shortlist: int = 40,
+    people: bool = True,
+    people_keywords: str = "",
+    people_affiliation: str = "",
+    people_max: int = 40,
+    github: bool = False,
+    github_keywords: str = "",
+    github_location: str = "",
+    github_max: int = 15,
+    mailto: str | None = None,
+    progress=None,
+) -> list[Candidate]:
+    """完整 sourcing 流水线。返回打分排序后的候选人列表（含 search_links）。
+
+    `progress(msg)` 可选回调，CLI 打到 stderr、web 推 SSE 进度。
+    """
+    global _MAILTO
+    if mailto:
+        _MAILTO = mailto
+
+    def emit(m: str) -> None:
+        if progress:
+            progress(m)
+
+    emit(f"[1/6] OpenAlex 检索高引论文: {query!r} (≥{min_cites}引, {from_year}+)…")
+    works = oa_search_works(query, from_year=from_year,
+                            min_cites=min_cites, max_papers=max_papers)
+    emit(f"      命中 {len(works)} 篇")
+    if not works:
+        emit("没有命中，放宽 min_cites 或换关键词。")
+        return []
+
+    emit("[2/6] 展开作者 + 去重…")
+    cands_map = collect_candidates(works, max_authors=max_authors)
+    emit(f"      唯一候选人 {len(cands_map)}")
+
+    emit("[3/6] OpenAlex 批量富集 (h-index/活跃度/现任机构/履历)…")
+    enrich_openalex(cands_map)
+
+    if people:
+        pkw = people_keywords or query
+        tail = f" @ {people_affiliation}" if people_affiliation else ""
+        emit(f"[+]   ORCID 人物搜索（非论文渠道）: {pkw!r}{tail}…")
+        found = orcid_people_search(pkw, affiliation=people_affiliation,
+                                    max_results=people_max)
+        people_cands = collect_people_candidates(found, pkw)
+        before = len(cands_map)
+        merge_candidates(cands_map, people_cands)
+        emit(f"      ORCID 命中 {len(found)} 人 → 新增 {len(cands_map) - before} 人")
+
+    if github:
+        gkw = github_keywords or query
+        gtail = f" @ {github_location}" if github_location else ""
+        emit(f"[+]   GitHub 用户搜索（计算/bioinfo 渠道）: {gkw!r}{gtail}…")
+        gh_cands = collect_github_candidates(gkw, max_results=github_max,
+                                             location=github_location)
+        before = len(cands_map)
+        merge_candidates(cands_map, gh_cands)
+        emit(f"      GitHub 命中 {len(gh_cands)} 人 → 新增 {len(cands_map) - before} 人")
+
+    emit("[4/6] NIH RePORTER(经费) + ClinicalTrials.gov(临床PI) 建索引…")
+    grants_idx = reporter_index(query, from_year=from_year)
+    trials_idx = ctgov_index(query)
+    emit(f"      grant PI {len(grants_idx)} 人 · trial official {len(trials_idx)} 人")
+
+    cands = list(cands_map.values())
+    attach_funding_trials(cands, grants_idx, trials_idx)
+
+    for c in cands:
+        c.score = score(c, seniority=seniority)
+    cands.sort(key=lambda c: c.score, reverse=True)
+    sl = cands[:shortlist]
+    if github:
+        in_sl = set(id(c) for c in sl)
+        sl += [c for c in cands if "github" in c.sources and id(c) not in in_sl]
+
+    emit(f"[5/6] 对 top {len(sl)} 深度富集: ORCID 现任雇主 + 通讯邮箱…")
+    deep_enrich(sl)
+    attach_emails(sl)
+
+    emit("[6/6] 重新打分 + 排序…")
+    for c in sl:
+        c.score = score(c, seniority=seniority)
+    sl.sort(key=lambda c: c.score, reverse=True)
+    attach_search_links(sl)
+    return sl
+
+
+def main() -> int:
     ap = argparse.ArgumentParser(description="科研候选人 sourcing（私人用，公开学术数据）")
     ap.add_argument("query", help="技术/治疗领域关键词，如 'antibody drug conjugate linker'")
     ap.add_argument("--from-year", type=int, default=2023)
@@ -828,75 +925,20 @@ def main() -> int:
     ap.add_argument("--mailto", default=_MAILTO, help="OpenAlex polite pool 联系邮箱")
     args = ap.parse_args()
 
-    _MAILTO = args.mailto
-
     def log(m): print(m, file=sys.stderr, flush=True)
 
-    log(f"[1/6] OpenAlex 检索高引论文: {args.query!r} "
-        f"(≥{args.min_cites}引, {args.from_year}+)…")
-    works = oa_search_works(args.query, from_year=args.from_year,
-                            min_cites=args.min_cites, max_papers=args.max_papers)
-    log(f"      命中 {len(works)} 篇")
-    if not works:
-        log("没有命中，放宽 --min-cites 或换关键词。")
+    shortlist = run_pipeline(
+        args.query, from_year=args.from_year, min_cites=args.min_cites,
+        max_papers=args.max_papers, max_authors=args.max_authors,
+        seniority=args.seniority, shortlist=args.shortlist,
+        people=args.people, people_keywords=args.people_keywords,
+        people_affiliation=args.people_affiliation, people_max=args.people_max,
+        github=args.github, github_keywords=args.github_keywords,
+        github_location=args.github_location, github_max=args.github_max,
+        mailto=args.mailto, progress=log,
+    )
+    if not shortlist:
         return 1
-
-    log("[2/6] 展开作者 + 去重…")
-    cands_map = collect_candidates(works, max_authors=args.max_authors)
-    log(f"      唯一候选人 {len(cands_map)}")
-
-    log("[3/6] OpenAlex 批量富集 (h-index/活跃度/现任机构/履历)…")
-    enrich_openalex(cands_map)
-
-    if args.people:
-        pkw = args.people_keywords or args.query
-        tail = f" @ {args.people_affiliation}" if args.people_affiliation else ""
-        log(f"[+]   ORCID 人物搜索（非论文渠道）: {pkw!r}{tail}…")
-        people = orcid_people_search(pkw, affiliation=args.people_affiliation,
-                                     max_results=args.people_max)
-        people_cands = collect_people_candidates(people, pkw)
-        before = len(cands_map)
-        merge_candidates(cands_map, people_cands)
-        log(f"      ORCID 命中 {len(people)} 人 → 新增 {len(cands_map) - before} 人"
-            f"（其余与论文渠道重合）")
-
-    if args.github:
-        gkw = args.github_keywords or args.query
-        gtail = f" @ {args.github_location}" if args.github_location else ""
-        log(f"[+]   GitHub 用户搜索（计算/bioinfo 渠道）: {gkw!r}{gtail}…")
-        gh_cands = collect_github_candidates(gkw, max_results=args.github_max,
-                                             location=args.github_location)
-        before = len(cands_map)
-        merge_candidates(cands_map, gh_cands)
-        log(f"      GitHub 命中 {len(gh_cands)} 人 → 新增 {len(cands_map) - before} 人")
-
-    log("[4/6] NIH RePORTER(经费) + ClinicalTrials.gov(临床PI) 建索引…")
-    grants_idx = reporter_index(args.query, from_year=args.from_year)
-    trials_idx = ctgov_index(args.query)
-    log(f"      grant PI {len(grants_idx)} 人 · trial official {len(trials_idx)} 人")
-
-    cands = list(cands_map.values())
-    attach_funding_trials(cands, grants_idx, trials_idx)
-
-    # 初步打分 → 取 shortlist 做昂贵的 ORCID/邮箱富集
-    for c in cands:
-        c.score = score(c, seniority=args.seniority)
-    cands.sort(key=lambda c: c.score, reverse=True)
-    shortlist = cands[:args.shortlist]
-    # 显式开启的 GitHub 渠道候选人（已富集、数量少）不该被分数截断静默丢掉，保留进 shortlist
-    if args.github:
-        in_sl = set(id(c) for c in shortlist)
-        shortlist += [c for c in cands if "github" in c.sources and id(c) not in in_sl]
-
-    log(f"[5/6] 对 top {len(shortlist)} 深度富集: ORCID 现任雇主 + 通讯邮箱…")
-    deep_enrich(shortlist)
-    attach_emails(shortlist)
-
-    log("[6/6] 重新打分 + 排序…")
-    for c in shortlist:
-        c.score = score(c, seniority=args.seniority)
-    shortlist.sort(key=lambda c: c.score, reverse=True)
-    attach_search_links(shortlist)
 
     print(fmt_console(shortlist, top=args.top))
 
