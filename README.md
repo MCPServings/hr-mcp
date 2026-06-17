@@ -135,3 +135,9 @@ sourcing). No scraping of private profiles.
 - Optional sources: PatentsView / Lens (inventors), bioRxiv/medRxiv (preprints),
   Semantic Scholar (citation-graph cross-check).
 - CSV / spreadsheet export.
+
+---
+
+## License
+
+MIT © MCPServings. See [LICENSE](LICENSE).
