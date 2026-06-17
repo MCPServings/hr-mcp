@@ -5,8 +5,8 @@ therapeutic topic; it returns a ranked list of recruitable scientists — each
 with a **resolved current employer**, academic strength, funding & clinical
 signals, and (when the paper makes it public) a contact email.
 
-It chains six official, public scholarly APIs into one pipeline that turns a
-*paper byline* into a *real person you can reach*:
+It chains official, public scholarly APIs into one pipeline that turns a
+*paper byline* (or a *self-declared expertise*) into a *real person you can reach*:
 
 ```
 OpenAlex  (high-cited papers → authors → h-index, recent activity, affiliation history)
@@ -18,6 +18,12 @@ OpenAlex  (high-cited papers → authors → h-index, recent activity, affiliati
         │
         ▼
    de-duplicate → score → rank → console table + JSON dossier
+        ▲
+        │
+ORCID people-search  ── a complementary, people-first channel (non-paper) ──┘
+   (find people who *declare* the field as a keyword and/or work at a target
+    company, then reverse-look up OpenAlex for h-index — surfaces strong
+    industry candidates whose papers aren't highly cited)
 ```
 
 No third-party dependencies — pure Python standard library. One file does the work.
@@ -33,10 +39,15 @@ No third-party dependencies — pure Python standard library. One file does the 
 | **Europe PMC** | corresponding-author email embedded in affiliation text | no |
 | **NIH RePORTER** | active research grants ($ amount + PI + org) — a live, funded lab | no |
 | **ClinicalTrials.gov** v2 | trial principal investigators & sponsors (surfaces *industry-employed* clinicians) | no |
+| **ORCID expanded-search** | *people-first* channel: find researchers who declare the field as a keyword and/or work at a target company — independent of paper citations | no |
 
 ORCID is the linchpin: it both **disambiguates** a byline into one real person
 and reports where they work **now** (paper affiliations are only current as of
-publication).
+publication). The two entry points are complementary: the **paper channel**
+finds authors of high-cited works; the **ORCID people channel** finds people who
+*self-declare* the expertise (or sit at a named competitor) even when their
+papers aren't highly cited. Hits are merged and de-duplicated by ORCID /
+OpenAlex id.
 
 ---
 
@@ -63,6 +74,10 @@ hr-mcp "antibody drug conjugate linker payload" \
 # or without installing
 python -m hr_mcp "KRAS G12C inhibitor covalent" --seniority senior --top 10
 python hr_mcp/sourcing.py "GLP-1 receptor agonist obesity" --top 15
+
+# mine a specific competitor's bench scientists (people-first channel)
+python -m hr_mcp "antibody drug conjugate" --seniority senior \
+    --people-affiliation "Genentech" --people-max 40 --top 25
 ```
 
 ### Options
@@ -78,6 +93,10 @@ python hr_mcp/sourcing.py "GLP-1 receptor agonist obesity" --top 15
 | `--shortlist` | `40` | how many candidates get the expensive ORCID + email enrichment |
 | `--top` | `20` | how many to print to the console |
 | `--json FILE` | — | write the full dossier (all shortlisted candidates) to JSON |
+| `--people` / `--no-people` | on | also run the ORCID people-search channel (non-paper) |
+| `--people-keywords` | = `query` | comma-separated keywords for ORCID people-search |
+| `--people-affiliation` | — | restrict ORCID people-search to an org (e.g. `Genentech`) to mine a competitor |
+| `--people-max` | `40` | how many people to pull from ORCID search |
 | `--mailto` | `research@example.org` | contact address for the OpenAlex polite pool |
 
 ### Ranking
@@ -91,7 +110,11 @@ the work now**, not survey authors:
 - recent activity — OpenAlex 2-year mean citedness (gated on a real publication record)
 - topic depth — number of on-topic hits
 - seniority fit — `junior` penalises h-index above ~40
+- self-declared expertise — ORCID keyword match (people-first channel)
 - bonuses — active grant, clinical-PI role, industry employment, known current employer, public email
+
+Each candidate is tagged with its origin channel(s) — `src:paper`,
+`src:orcid-people`, or `src:paper+orcid-people` when both agree.
 
 ---
 

@@ -8,7 +8,9 @@
     → Europe PMC / PubMed(通讯作者邮箱，若论文公开了)
     → NIH RePORTER(在研经费 $ 信号)
     → ClinicalTrials.gov(临床试验 PI / 竞品在职)
-  → 去重 + 打分 + 排序 → JSON dossier + 终端表格
+  另一条互补的「以人为中心」渠道（非论文）：
+    ORCID expanded-search(按研究关键词/机构直接找人) → 反查 OpenAlex 补 h-index
+    → 按 ORCID/姓名与论文渠道去重合并（能捞到论文不高引但产业经验深的人）
 
 零三方依赖，只要 python3。
 
@@ -331,6 +333,8 @@ class Candidate:
     # output
     score: float = 0.0
     flags: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)        # 召回渠道: paper / orcid-people
+    match_keywords: list[str] = field(default_factory=list)  # ORCID 自填关键词命中
 
 
 _POS_RANK = {"first": 0, "last": 1, "middle": 2}
@@ -361,6 +365,7 @@ def collect_candidates(works: list[dict], *, max_authors: int) -> dict[str, Cand
             if not c:
                 c = Candidate(name=nm, name_key=name_key(nm), openalex_id=oid,
                               orcid=(au.get("orcid") or "").replace("https://orcid.org/", "") or None)
+                c.sources = ["paper"]
                 cands[oid] = c
             pos = a.get("author_position", "middle")
             if _POS_RANK.get(pos, 2) < _POS_RANK.get(c.best_position, 2):
@@ -374,31 +379,38 @@ def collect_candidates(works: list[dict], *, max_authors: int) -> dict[str, Cand
     return cands
 
 
+def _apply_oa_author(c: Candidate, a: dict) -> None:
+    """把一条 OpenAlex 作者记录的指标填进 Candidate（论文渠道和人物渠道共用）。"""
+    s = a.get("summary_stats") or {}
+    c.h_index = s.get("h_index")
+    c.i10 = s.get("i10_index")
+    c.recent_activity = s.get("2yr_mean_citedness")
+    c.total_citations = a.get("cited_by_count")
+    c.works_count = a.get("works_count")
+    if not c.openalex_id and a.get("id"):
+        c.openalex_id = _short_oa(a.get("id"))
+    insts = a.get("last_known_institutions") or []
+    if insts:
+        c.last_known_institution = insts[0].get("display_name")
+        if is_industry(c.last_known_institution):
+            c.is_industry = True
+    hist = []
+    for aff in a.get("affiliations", []) or []:
+        nm = (aff.get("institution") or {}).get("display_name")
+        if nm and nm not in hist:
+            hist.append(nm)
+    if hist:
+        c.affiliation_history = hist[:6]
+    if not c.orcid and a.get("orcid"):
+        c.orcid = a["orcid"].replace("https://orcid.org/", "")
+
+
 def enrich_openalex(cands: dict[str, Candidate]) -> None:
     recs = oa_batch_authors(list(cands.keys()))
     for oid, c in cands.items():
         a = recs.get(oid)
-        if not a:
-            continue
-        s = a.get("summary_stats") or {}
-        c.h_index = s.get("h_index")
-        c.i10 = s.get("i10_index")
-        c.recent_activity = s.get("2yr_mean_citedness")
-        c.total_citations = a.get("cited_by_count")
-        c.works_count = a.get("works_count")
-        insts = a.get("last_known_institutions") or []
-        if insts:
-            c.last_known_institution = insts[0].get("display_name")
-            if is_industry(c.last_known_institution):
-                c.is_industry = True
-        hist = []
-        for aff in a.get("affiliations", []) or []:
-            nm = (aff.get("institution") or {}).get("display_name")
-            if nm and nm not in hist:
-                hist.append(nm)
-        c.affiliation_history = hist[:6]
-        if not c.orcid and a.get("orcid"):
-            c.orcid = a["orcid"].replace("https://orcid.org/", "")
+        if a:
+            _apply_oa_author(c, a)
 
 
 def deep_enrich(cands: list[Candidate], *, workers: int = 8) -> None:
@@ -453,6 +465,130 @@ def attach_funding_trials(cands: list[Candidate], grants_idx: dict, trials_idx: 
             c.flags.append("industry")
 
 
+# ----------------------------------------------------------------------------- ORCID people search (非论文渠道)
+def orcid_people_search(keywords: str, *, affiliation: str = "",
+                        max_results: int = 40) -> list[dict]:
+    """以人为中心：用 ORCID expanded-search 按 研究关键词(+可选机构) 直接找人。
+
+    这条渠道和“论文→作者”互补——能捞到论文不高引、但在 ORCID 里声明了该领域、
+    或在目标公司任职的人（典型如产业界研发）。返回 [{orcid,name,institutions}]。
+    """
+    terms = [t.strip() for t in re.split(r"[,\n]", keywords) if t.strip()]
+    if not terms:
+        return []
+    # ORCID 的 keyword: 是精确短语匹配——长短语（"antibody drug conjugate"）很少有人原样标，
+    # 与机构 AND 起来常 0 命中。所以既放整短语，也放拆出的单词，再补一条自由文本，最大化召回。
+    clauses: list[str] = []
+    for t in terms:
+        clauses.append(f'keyword:"{t}"')
+        for w in t.split():
+            if len(w) > 2:
+                clauses.append(f'keyword:"{w}"')
+    # 去重保序
+    clauses = list(dict.fromkeys(clauses))
+    kw_clause = " OR ".join(clauses)
+    free_text = " ".join(terms)
+    q = f"({kw_clause} OR {free_text})"
+    if affiliation.strip():
+        q += f' AND affiliation-org-name:"{affiliation.strip()}"'
+    out: list[dict] = []
+    seen: set[str] = set()
+    for start in range(0, max(1, max_results), 50):
+        rows = min(50, max_results - start)
+        if rows <= 0:
+            break
+        data = get_json(ORCID, "/expanded-search/",
+                        {"q": q, "rows": rows, "start": start},
+                        headers={"Accept": "application/json"})
+        results = data.get("expanded-result") or []
+        if not results:
+            break
+        for r in results:
+            oid = r.get("orcid-id")
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            nm = f"{r.get('given-names','') or ''} {r.get('family-names','') or ''}".strip()
+            out.append({"orcid": oid, "name": nm,
+                        "institutions": r.get("institution-name") or []})
+        if len(results) < rows:
+            break
+        time.sleep(0.3)
+    return out
+
+
+def oa_authors_by_orcid(orcids: list[str]) -> dict[str, dict]:
+    """用 ORCID 反查 OpenAlex 作者（拿 h-index/活跃度/现任机构）。{orcid: record}。"""
+    enriched: dict[str, dict] = {}
+    uniq = [o for o in dict.fromkeys(orcids) if o]
+    for i in range(0, len(uniq), 50):
+        chunk = uniq[i:i + 50]
+        filt = "|".join(f"https://orcid.org/{o}" for o in chunk)
+        data = get_json(OA, "/authors", {
+            "filter": f"orcid:{filt}",
+            "per_page": len(chunk),
+            "select": "id,display_name,orcid,works_count,cited_by_count,"
+                      "summary_stats,last_known_institutions,affiliations",
+            "mailto": _MAILTO,
+        })
+        for a in data.get("results") or []:
+            oid = (a.get("orcid") or "").replace("https://orcid.org/", "")
+            if oid:
+                enriched[oid] = a
+        time.sleep(0.3)
+    return enriched
+
+
+def collect_people_candidates(people: list[dict], keywords: str) -> list[Candidate]:
+    """把 ORCID 人物搜索结果转成 Candidate，并用 OpenAlex 反查补学术指标。"""
+    if not people:
+        return []
+    oa_recs = oa_authors_by_orcid([p["orcid"] for p in people])
+    kw_list = [t.strip() for t in re.split(r"[,\n]", keywords) if t.strip()]
+    cands: list[Candidate] = []
+    for p in people:
+        oid = p["orcid"]
+        c = Candidate(name=p["name"], name_key=name_key(p["name"]), orcid=oid)
+        c.sources = ["orcid-people"]
+        c.match_keywords = kw_list[:5]
+        a = oa_recs.get(oid)
+        if a:
+            _apply_oa_author(c, a)
+        if not c.last_known_institution and p.get("institutions"):
+            c.last_known_institution = p["institutions"][0]
+            if is_industry(c.last_known_institution):
+                c.is_industry = True
+        cands.append(c)
+    return cands
+
+
+def merge_candidates(paper_map: dict[str, Candidate],
+                     people: list[Candidate]) -> dict[str, Candidate]:
+    """把人物渠道候选人并入论文渠道候选池，按 OpenAlex id / ORCID 去重。"""
+    by_orcid = {c.orcid: c for c in paper_map.values() if c.orcid}
+    for pc in people:
+        existing = None
+        if pc.openalex_id and pc.openalex_id in paper_map:
+            existing = paper_map[pc.openalex_id]
+        elif pc.orcid and pc.orcid in by_orcid:
+            existing = by_orcid[pc.orcid]
+        if existing:
+            for src in pc.sources:
+                if src not in existing.sources:
+                    existing.sources.append(src)
+            for kw in pc.match_keywords:
+                if kw not in existing.match_keywords:
+                    existing.match_keywords.append(kw)
+            if pc.is_industry:
+                existing.is_industry = True
+        else:
+            key = pc.openalex_id or f"orcid:{pc.orcid}"
+            paper_map[key] = pc
+            if pc.orcid:
+                by_orcid[pc.orcid] = pc
+    return paper_map
+
+
 # ----------------------------------------------------------------------------- scoring
 def score(c: Candidate, *, seniority: str) -> float:
     best_cites = max((p["cites"] for p in c.papers), default=0)
@@ -462,6 +598,12 @@ def score(c: Candidate, *, seniority: str) -> float:
     if seniority == "senior" and c.best_position == "last":
         pos_w = 1.0                                         # 招资深时通讯作者(PI)满权
     s *= pos_w
+
+    # 纯 ORCID 人物渠道（无论文署名命中）：用 h-index 撑基础影响力，避免无脑沉底。
+    if not c.papers:
+        s = max(s, (c.h_index or 0) * 1.5)
+    if c.match_keywords:                                    # ORCID 自填该领域关键词 = 主动声明
+        s += min(len(c.match_keywords), 3) * 4.0
 
     # 近2年活跃度：只对有一定产出的人计入，避免"单篇爆款综述"把 h-index=1 的人顶上来。
     if c.recent_activity and (c.works_count or 0) >= 5:
@@ -498,14 +640,21 @@ def fmt_console(cands: list[Candidate], *, top: int) -> str:
         where = c.current_employer or c.last_known_institution or "?"
         role = f" · {c.current_role}" if c.current_role else ""
         since = f" (since {c.current_since})" if c.current_since else ""
-        tags = " ".join(f"[{f}]" for f in c.flags)
+        flagset = list(c.flags)
+        if c.sources:
+            flagset.append("src:" + "+".join(c.sources))
+        tags = " ".join(f"[{f}]" for f in flagset)
+        if c.papers:
+            contrib = (f"本领域命中 {len(c.papers)} 篇 · 最佳[{best.get('cites','?')}引/"
+                       f"{best.get('year','?')}] {(best.get('title','') or '')[:56]}")
+        else:
+            contrib = f"ORCID 声明关键词: {', '.join(c.match_keywords[:4]) or '—'}"
         lines.append(
             f"{i:>2}. {c.name}  —  score {c.score}  {tags}\n"
             f"     现任: {where}{role}{since}\n"
             f"     学术: h-index={c.h_index}  近2yr活跃={c.recent_activity}  "
             f"总引={c.total_citations}  作品={c.works_count}  ORCID={c.orcid or '—'}\n"
-            f"     贡献: 本领域命中 {len(c.papers)} 篇 · 最佳[{best.get('cites','?')}引/{best.get('year','?')}] "
-            f"{(best.get('title','') or '')[:56]}\n"
+            f"     贡献: {contrib}\n"
             f"     主题: {', '.join(c.topics[:3])}\n"
             f"     联系: email={c.email or '—'}"
         )
@@ -535,6 +684,13 @@ def main() -> int:
     ap.add_argument("--shortlist", type=int, default=40, help="深度富集(ORCID/邮箱)的候选人数上限")
     ap.add_argument("--top", type=int, default=20, help="终端展示前 N 名")
     ap.add_argument("--json", default="", help="把完整 dossier 写到该 JSON 文件")
+    ap.add_argument("--people", action=argparse.BooleanOptionalAction, default=True,
+                    help="额外用 ORCID 人物搜索补充候选人（默认开；--no-people 关闭）")
+    ap.add_argument("--people-keywords", default="",
+                    help="ORCID 人物搜索关键词（逗号分隔；默认用 query）")
+    ap.add_argument("--people-affiliation", default="",
+                    help="限定 ORCID 人物搜索的机构，挖特定公司（如 Genentech）")
+    ap.add_argument("--people-max", type=int, default=40, help="ORCID 人物搜索取多少人")
     ap.add_argument("--mailto", default=_MAILTO, help="OpenAlex polite pool 联系邮箱")
     args = ap.parse_args()
 
@@ -557,6 +713,18 @@ def main() -> int:
 
     log("[3/6] OpenAlex 批量富集 (h-index/活跃度/现任机构/履历)…")
     enrich_openalex(cands_map)
+
+    if args.people:
+        pkw = args.people_keywords or args.query
+        tail = f" @ {args.people_affiliation}" if args.people_affiliation else ""
+        log(f"[+]   ORCID 人物搜索（非论文渠道）: {pkw!r}{tail}…")
+        people = orcid_people_search(pkw, affiliation=args.people_affiliation,
+                                     max_results=args.people_max)
+        people_cands = collect_people_candidates(people, pkw)
+        before = len(cands_map)
+        merge_candidates(cands_map, people_cands)
+        log(f"      ORCID 命中 {len(people)} 人 → 新增 {len(cands_map) - before} 人"
+            f"（其余与论文渠道重合）")
 
     log("[4/6] NIH RePORTER(经费) + ClinicalTrials.gov(临床PI) 建索引…")
     grants_idx = reporter_index(args.query, from_year=args.from_year)
