@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hr-mcp"
+version = "0.1.0"
+description = "Scholarly talent sourcing — turn a research topic into a ranked list of recruitable scientists with resolved current employers."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "MCPServings" }]
+keywords = ["recruiting", "sourcing", "openalex", "orcid", "pubmed", "research", "talent"]
+# Core pipeline is pure standard library — no third-party dependencies.
+dependencies = []
+
+[project.scripts]
+hr-mcp = "hr_mcp.sourcing:main"
+
+[tool.setuptools]
+packages = ["hr_mcp"]
