@@ -129,23 +129,96 @@ def is_industry(org: str) -> bool:
     return any(k in o for k in _INDUSTRY)
 
 
-def oa_search_works(query: str, *, from_year: int, min_cites: int,
-                    max_papers: int) -> list[dict]:
-    # title_and_abstract.search 远比宽口径 search 精准：只命中真正"讲这个主题"的论文，
-    # 而不是正文里顺带提到关键词的综述（实测能把 ADC 综述噪声从结果里剔掉）。
-    topic = query.replace(",", " ").strip()
+def _oa_works_once(topic: str, *, from_year: int, min_cites: int, per: int,
+                   wide: bool = False) -> list[dict]:
+    """单次 OpenAlex /works 查询。wide=False 用 title_and_abstract.search（精准），
+    wide=True 用宽口径 search（召回大、噪声多，作降级用）。"""
+    topic = topic.replace(",", " ").strip()
+    if not topic:
+        return []
+    select = ("id,ids,doi,title,publication_year,cited_by_count,"
+              "authorships,primary_topic")
+    flt = (f"from_publication_date:{from_year}-01-01,"
+           f"cited_by_count:>{max(min_cites - 1, 0)},type:article")
+    params = {"sort": "cited_by_count:desc", "per_page": per,
+              "select": select, "mailto": _MAILTO}
+    if wide:
+        params["search"] = topic
+        params["filter"] = flt
+    else:
+        params["filter"] = f"title_and_abstract.search:{topic},{flt}"
+    data = get_json(OA, "/works", params)
+    return data.get("results") or []
+
+
+def _dedup_works(works: list[dict]) -> list[dict]:
+    """按 DOI（无则 OpenAlex id）去重，保序。"""
+    seen: set[str] = set()
+    out: list[dict] = []
+    for w in works:
+        key = (w.get("doi") or w.get("id") or "").lower()
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(w)
+    return out
+
+
+def oa_search_works(query, *, from_year: int, min_cites: int, max_papers: int,
+                    progress=None) -> list[dict]:
+    """检索高引论文。`query` 可为单串或多语言变体列表（并发各查 → 按 DOI 去重合并）。
+
+    若合并后命中过少，自动**逐级拓宽**：精准(title_abs) → 减词 → 退宽口径 search
+    → 放宽引用阈值/年份。每个变体都走同一套拓宽链。
+    """
+    variants = [query] if isinstance(query, str) else list(query)
+    variants = [v.strip() for v in variants if v and v.strip()]
+    if not variants:
+        return []
     per = min(max_papers, 100)
-    data = get_json(OA, "/works", {
-        "filter": f"title_and_abstract.search:{topic},"
-                  f"from_publication_date:{from_year}-01-01,"
-                  f"cited_by_count:>{max(min_cites - 1, 0)},type:article",
-        "sort": "cited_by_count:desc",
-        "per_page": per,
-        "select": "id,ids,doi,title,publication_year,cited_by_count,"
-                  "authorships,primary_topic",
-        "mailto": _MAILTO,
-    })
-    return (data.get("results") or [])[:max_papers]
+
+    def emit(m):
+        if progress:
+            progress(m)
+
+    # 第 1 轮：所有变体并发精准查
+    def _precise(v):
+        return _oa_works_once(v, from_year=from_year, min_cites=min_cites, per=per)
+    pooled: list[dict] = []
+    with ThreadPoolExecutor(max_workers=min(len(variants), 6)) as ex:
+        for res in ex.map(_precise, variants):
+            pooled.extend(res)
+    pooled = _dedup_works(pooled)
+    if len(pooled) >= max(3, max_papers // 3):
+        return sorted(pooled, key=lambda w: w.get("cited_by_count", 0),
+                      reverse=True)[:max_papers]
+
+    # 命中过少 → 自动拓宽（用最长的变体作主词，最可能是英文/信息量最大）
+    main = max(variants, key=len)
+    words = main.split()
+    widen_steps = []
+    if len(words) > 3:
+        widen_steps.append(("减词到前3个关键词",
+                            lambda: _oa_works_once(" ".join(words[:3]),
+                                from_year=from_year, min_cites=min_cites, per=per)))
+    widen_steps.append(("退到宽口径 search",
+                        lambda: _oa_works_once(main, from_year=from_year,
+                            min_cites=min_cites, per=per, wide=True)))
+    widen_steps.append(("放宽引用阈值 + 回溯年份",
+                        lambda: _oa_works_once(main, from_year=max(from_year - 3, 1990),
+                            min_cites=0, per=per, wide=True)))
+    for label, step in widen_steps:
+        if len(pooled) >= max(3, max_papers // 3):
+            break
+        emit(f"      命中偏少（{len(pooled)}）→ 自动拓宽：{label}…")
+        try:
+            pooled = _dedup_works(pooled + step())
+        except Exception:
+            pass
+    return sorted(pooled, key=lambda w: w.get("cited_by_count", 0),
+                  reverse=True)[:max_papers]
+
 
 
 def oa_batch_authors(author_ids: list[str]) -> dict[str, dict]:
@@ -895,6 +968,7 @@ def run_pipeline(
     github_location: str = "",
     github_max: int = 15,
     countries=None,
+    query_variants=None,
     mailto: str | None = None,
     progress=None,
 ) -> list[Candidate]:
@@ -902,19 +976,27 @@ def run_pipeline(
 
     `progress(msg)` 可选回调，CLI 打到 stderr、web 推 SSE 进度。
     `countries` 可选 ISO-2 国码列表/逗号串，按现任/最近机构所在国过滤。
+    `query_variants` 可选多语言关键词变体列表（含 query 本身），并发查 → 按 DOI 去重合并。
     """
     global _MAILTO
     if mailto:
         _MAILTO = mailto
     want_countries = normalize_countries(countries)
+    # 多语言变体：去重，确保原 query 在内
+    variants = [query] + [v for v in (query_variants or []) if v and v.strip()]
+    seen_v: set[str] = set()
+    variants = [v.strip() for v in variants
+                if v and v.strip() and not (v.strip().lower() in seen_v
+                                            or seen_v.add(v.strip().lower()))]
 
     def emit(m: str) -> None:
         if progress:
             progress(m)
 
-    emit(f"[1/6] OpenAlex 检索高引论文: {query!r} (≥{min_cites}引, {from_year}+)…")
-    works = oa_search_works(query, from_year=from_year,
-                            min_cites=min_cites, max_papers=max_papers)
+    vshow = f"（{len(variants)} 个语言变体）" if len(variants) > 1 else ""
+    emit(f"[1/6] OpenAlex 检索高引论文: {query!r}{vshow} (≥{min_cites}引, {from_year}+)…")
+    works = oa_search_works(variants, from_year=from_year, min_cites=min_cites,
+                            max_papers=max_papers, progress=emit)
     emit(f"      命中 {len(works)} 篇")
     if not works:
         emit("没有命中，放宽 min_cites 或换关键词。")
@@ -928,7 +1010,8 @@ def run_pipeline(
     enrich_openalex(cands_map)
 
     if people:
-        pkw = people_keywords or query
+        # 没指定人物关键词时，用全部语言变体（中国学者常用中文标 ORCID keyword，多语言能多捞）
+        pkw = people_keywords or ", ".join(variants)
         tail = f" @ {people_affiliation}" if people_affiliation else ""
         emit(f"[+]   ORCID 人物搜索（非论文渠道）: {pkw!r}{tail}…")
         found = orcid_people_search(pkw, affiliation=people_affiliation,
@@ -1007,6 +1090,8 @@ def main() -> int:
     ap.add_argument("--github-max", type=int, default=15, help="GitHub 搜索取多少人")
     ap.add_argument("--country", default="",
                     help="按国家/地区过滤（逗号分隔，ISO-2 或国名，如 'US,CN'；空=不限）")
+    ap.add_argument("--query-variants", default="",
+                    help="额外的多语言关键词变体（| 分隔；与 query 并发查后去重合并）")
     ap.add_argument("--mailto", default=_MAILTO, help="OpenAlex polite pool 联系邮箱")
     args = ap.parse_args()
 
@@ -1020,7 +1105,9 @@ def main() -> int:
         people_affiliation=args.people_affiliation, people_max=args.people_max,
         github=args.github, github_keywords=args.github_keywords,
         github_location=args.github_location, github_max=args.github_max,
-        countries=args.country, mailto=args.mailto, progress=log,
+        countries=args.country,
+        query_variants=[v for v in args.query_variants.split("|") if v.strip()],
+        mailto=args.mailto, progress=log,
     )
     if not shortlist:
         return 1
