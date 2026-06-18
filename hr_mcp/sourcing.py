@@ -339,6 +339,69 @@ class Candidate:
     match_keywords: list[str] = field(default_factory=list)  # ORCID 自填关键词命中
     github: dict = field(default_factory=dict)               # {login,url,followers,bio,location,company}
     search_links: dict = field(default_factory=dict)         # 深链搜索 URL（工具不抓，人工点开）
+    country: str | None = None                               # 现任/最近机构所在国 ISO-2（US/CN/…）
+
+
+# ----------------------------------------------------------------------------- 国家/地区解析
+# 从自由文本（GitHub location / 用户输入的国名）解析到 ISO-2 国码。
+_COUNTRY_ALIASES: dict[str, tuple[str, ...]] = {
+    "US": ("united states", "usa", "u.s.", "u.s.a", "america", "美国",
+           "boston", "new york", "san francisco", "california", "cambridge, ma",
+           "seattle", "chicago", "texas", "massachusetts"),
+    "CN": ("china", "p.r. china", "prc", "中国", "beijing", "shanghai",
+           "shenzhen", "guangzhou", "hangzhou", "北京", "上海"),
+    "GB": ("united kingdom", "uk", "england", "英国", "london", "cambridge, uk",
+           "oxford", "scotland"),
+    "DE": ("germany", "德国", "berlin", "munich", "慕尼黑"),
+    "FR": ("france", "法国", "paris"),
+    "CH": ("switzerland", "瑞士", "zurich", "basel", "geneva", "lausanne"),
+    "CA": ("canada", "加拿大", "toronto", "vancouver", "montreal"),
+    "JP": ("japan", "日本", "tokyo", "osaka", "kyoto"),
+    "KR": ("korea", "south korea", "韩国", "seoul"),
+    "SG": ("singapore", "新加坡"),
+    "AU": ("australia", "澳大利亚", "sydney", "melbourne"),
+    "NL": ("netherlands", "荷兰", "amsterdam", "utrecht", "leiden"),
+    "SE": ("sweden", "瑞典", "stockholm"),
+    "IL": ("israel", "以色列", "tel aviv", "jerusalem"),
+    "IN": ("india", "印度", "bangalore", "mumbai", "delhi"),
+    "HK": ("hong kong", "香港"),
+    "BE": ("belgium", "比利时", "leuven", "brussels"),
+    "ES": ("spain", "西班牙", "barcelona", "madrid"),
+    "IT": ("italy", "意大利", "milan", "rome"),
+    "DK": ("denmark", "丹麦", "copenhagen"),
+}
+_ISO_SET = set(_COUNTRY_ALIASES)
+
+
+def country_code(text: str) -> str | None:
+    """自由文本 → ISO-2 国码（大写），认不出返回 None。已是 ISO-2 直接透传。"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    up = t.upper()
+    if len(up) == 2 and up in _ISO_SET:
+        return up
+    low = t.lower()
+    for iso, aliases in _COUNTRY_ALIASES.items():
+        if any(a in low for a in aliases):
+            return iso
+    return None
+
+
+def normalize_countries(value) -> list[str]:
+    """把 逗号分隔的字符串 / 列表 规范化成 ISO-2 国码列表。"""
+    if not value:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[,\s]+", value)
+    else:
+        parts = list(value)
+    out: list[str] = []
+    for p in parts:
+        iso = country_code(str(p))
+        if iso and iso not in out:
+            out.append(iso)
+    return out
 
 
 _POS_RANK = {"first": 0, "last": 1, "middle": 2}
@@ -377,6 +440,12 @@ def collect_candidates(works: list[dict], *, max_authors: int) -> dict[str, Cand
             insts = [i.get("display_name", "") for i in a.get("institutions", [])]
             if insts and is_industry(insts[0]):
                 c.is_industry = True
+            # 论文署名机构的 country_code 先存一个（富集阶段会用更权威的 last_known 覆盖）
+            if not c.country:
+                for inst in (a.get("institutions") or []):
+                    if inst.get("country_code"):
+                        c.country = inst["country_code"].upper()
+                        break
             c.papers.append({**paper_meta, "position": pos})
             if topic and topic not in c.topics:
                 c.topics.append(topic)
@@ -396,6 +465,8 @@ def _apply_oa_author(c: Candidate, a: dict) -> None:
     insts = a.get("last_known_institutions") or []
     if insts:
         c.last_known_institution = insts[0].get("display_name")
+        if insts[0].get("country_code"):
+            c.country = insts[0]["country_code"].upper()   # 最权威：现任/最近机构所在国
         if is_industry(c.last_known_institution):
             c.is_industry = True
     hist = []
@@ -589,6 +660,8 @@ def merge_candidates(paper_map: dict[str, Candidate],
                     existing.match_keywords.append(kw)
             if pc.github and not existing.github:
                 existing.github = pc.github
+            if pc.country and not existing.country:
+                existing.country = pc.country
             if pc.is_industry:
                 existing.is_industry = True
         else:
@@ -679,6 +752,8 @@ def collect_github_candidates(query: str, *, max_results: int = 15,
         c.last_known_institution = c.last_known_institution or (company or None)
         if p.get("email"):
             c.email = p["email"]
+        loc = p.get("location") or ""
+        c.country = country_code(loc) or country_code(company)
         c.github = {
             "login": login,
             "url": p.get("html_url") or f"https://github.com/{login}",
@@ -754,6 +829,7 @@ def fmt_console(cands: list[Candidate], *, top: int) -> str:
         where = c.current_employer or c.last_known_institution or "?"
         role = f" · {c.current_role}" if c.current_role else ""
         since = f" (since {c.current_since})" if c.current_since else ""
+        cc = f" [{c.country}]" if c.country else ""
         flagset = list(c.flags)
         if c.sources:
             flagset.append("src:" + "+".join(c.sources))
@@ -765,7 +841,7 @@ def fmt_console(cands: list[Candidate], *, top: int) -> str:
             contrib = f"ORCID 声明关键词: {', '.join(c.match_keywords[:4]) or '—'}"
         lines.append(
             f"{i:>2}. {c.name}  —  score {c.score}  {tags}\n"
-            f"     现任: {where}{role}{since}\n"
+            f"     现任: {where}{role}{since}{cc}\n"
             f"     学术: h-index={c.h_index}  近2yr活跃={c.recent_activity}  "
             f"总引={c.total_citations}  作品={c.works_count}  ORCID={c.orcid or '—'}\n"
             f"     贡献: {contrib}\n"
@@ -801,8 +877,6 @@ def fmt_console(cands: list[Candidate], *, top: int) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
-    global _MAILTO
 def run_pipeline(
     query: str,
     *,
@@ -820,16 +894,19 @@ def run_pipeline(
     github_keywords: str = "",
     github_location: str = "",
     github_max: int = 15,
+    countries=None,
     mailto: str | None = None,
     progress=None,
 ) -> list[Candidate]:
     """完整 sourcing 流水线。返回打分排序后的候选人列表（含 search_links）。
 
     `progress(msg)` 可选回调，CLI 打到 stderr、web 推 SSE 进度。
+    `countries` 可选 ISO-2 国码列表/逗号串，按现任/最近机构所在国过滤。
     """
     global _MAILTO
     if mailto:
         _MAILTO = mailto
+    want_countries = normalize_countries(countries)
 
     def emit(m: str) -> None:
         if progress:
@@ -879,6 +956,12 @@ def run_pipeline(
     cands = list(cands_map.values())
     attach_funding_trials(cands, grants_idx, trials_idx)
 
+    if want_countries:
+        before = len(cands)
+        cands = [c for c in cands if c.country in want_countries]
+        emit(f"[国家] 按 {'/'.join(want_countries)} 过滤：{before} → {len(cands)} 人"
+              "（按现任/最近机构所在国；国别未知者已剔除）")
+
     for c in cands:
         c.score = score(c, seniority=seniority)
     cands.sort(key=lambda c: c.score, reverse=True)
@@ -922,6 +1005,8 @@ def main() -> int:
     ap.add_argument("--github-keywords", default="", help="GitHub 搜索关键词（默认用 query）")
     ap.add_argument("--github-location", default="", help="限定 GitHub 用户位置（如 Boston）")
     ap.add_argument("--github-max", type=int, default=15, help="GitHub 搜索取多少人")
+    ap.add_argument("--country", default="",
+                    help="按国家/地区过滤（逗号分隔，ISO-2 或国名，如 'US,CN'；空=不限）")
     ap.add_argument("--mailto", default=_MAILTO, help="OpenAlex polite pool 联系邮箱")
     args = ap.parse_args()
 
@@ -935,7 +1020,7 @@ def main() -> int:
         people_affiliation=args.people_affiliation, people_max=args.people_max,
         github=args.github, github_keywords=args.github_keywords,
         github_location=args.github_location, github_max=args.github_max,
-        mailto=args.mailto, progress=log,
+        countries=args.country, mailto=args.mailto, progress=log,
     )
     if not shortlist:
         return 1
